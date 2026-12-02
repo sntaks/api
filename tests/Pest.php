@@ -20,6 +20,7 @@ use App\Models\WagerRound;
 use App\Models\Wallet;
 use App\Services\LedgerService;
 use App\Services\PlayerTokenService;
+use Carbon\CarbonInterface;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
@@ -420,10 +421,12 @@ function jetPlace(Customer $player, JetRound $round, string $stake, ?string $aut
 /**
  * @return array<string, mixed>
  */
-function jetCashOut(Customer $player, int $betId, ?string $key = null): array
+function jetCashOut(Customer $player, int $betId, ?string $key = null, ?CarbonInterface $arrivedAt = null): array
 {
+    $arrivedAt ??= now();
+
     return app(JetOperationService::class)->execute($player, $key ?? (string) Str::uuid(), ['type' => 'cashout', 'bet_id' => $betId],
-        fn () => app(JetCashoutService::class)->cashOut($player, $betId));
+        fn () => app(JetCashoutService::class)->cashOut($player, $betId, $arrivedAt));
 }
 
 function jetBalance(Customer $player): string

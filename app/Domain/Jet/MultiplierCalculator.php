@@ -15,6 +15,14 @@ class MultiplierCalculator
         return log($crashMultiplier) / $k;
     }
 
+    /**
+     * The moment the curve reaches the crash point: the flight's true end, which the loop only observes later.
+     */
+    public function crashesAt(CarbonInterface $startedAt, float $k, float $crashMultiplier): CarbonInterface
+    {
+        return $startedAt->copy()->addMicroseconds((int) round($this->crashDelaySeconds($crashMultiplier, $k) * 1_000_000));
+    }
+
     public function currentMultiplier(CarbonInterface $startedAt, float $k, float $crashMultiplier, ?CarbonInterface $now = null): float
     {
         $now ??= Date::now();

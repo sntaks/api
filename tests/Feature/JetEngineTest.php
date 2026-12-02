@@ -1,6 +1,8 @@
 <?php
 
+use App\Domain\Jet\CashoutService;
 use App\Domain\Jet\JetException;
+use App\Domain\Jet\MultiplierCalculator;
 use App\Domain\Jet\RoundRecoveryService;
 use App\Domain\Jet\RoundScheduler;
 use App\Domain\Jet\RoundService;
@@ -14,6 +16,7 @@ use App\Models\Wallet;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 uses(RefreshDatabase::class);
 
@@ -100,6 +103,114 @@ it('pays a manual cash-out once, at the server multiplier, with winnings tax on 
         ->and(jetBalance($this->player))->toBe('1022.72')
         ->and(jetError(fn () => jetCashOut($this->player, $bet['id'])))->toBe('ALREADY_SETTLED')
         ->and(jetBalance($this->player))->toBe('1022.72');
+});
+
+/**
+ * A 1.90 round flown to $seconds after take-off and marked crashed by the loop (the crash moment is about 2.5675 s).
+ *
+ * @return array{0: JetRound, 1: array<string, mixed>, 2: array<string, mixed>}
+ */
+function jetCrashedNearOneNinety(Customer $player, float $seconds = 2.6): array
+{
+    $round = jetBettingRound('1.90');
+    $manual = jetPlace($player, $round, '100.00')['bet'];
+    $auto = jetPlace($player, $round, '100.00', '1.95')['bet'];
+    $round = jetFly($round, 0);
+    test()->travelTo($round->started_at->copy()->addMilliseconds((int) ($seconds * 1000)));
+
+    return [app(RoundService::class)->crashRound($round), $manual, $auto];
+}
+
+it('pays a cash-out that arrived before the crash but got the fence after the loop crashed the round, once, then settles the rest', function () {
+    [$round, $manual, $auto] = jetCrashedNearOneNinety($this->player);
+    $arrivedAt = $round->started_at->copy()->addMilliseconds(2500);
+    $this->travelTo($round->started_at->copy()->addMilliseconds(2900));
+
+    $receipt = jetCashOut($this->player, $manual['id'], null, $arrivedAt);
+
+    // e^(0.25 × 2.5) = 1.86824…: both the multiplier and the gross are rounded down
+    expect($receipt['bet'])->toMatchArray(['status' => 'won', 'cashout_multiplier' => '1.86', 'gross_payout' => '186.82']);
+
+    $this->travelTo(app(CashoutService::class)->closesAt($round));
+    $settled = app(SettlementService::class)->settle($round);
+    $manualWager = Wager::where('reference', $manual['bet_reference'])->sole();
+
+    expect($settled->status)->toBe(JetRound::STATUS_SETTLED)
+        ->and(JetBet::find($manual['id']))->status->toBe(JetBet::STATUS_WON)->cashout_multiplier->toBe('1.86')
+        ->and($manualWager->status)->toBe(Wager::STATUS_WON)
+        ->and(DB::table('wager_settlements')->where('wager_id', $manualWager->id)->count())->toBe(1)
+        ->and(JetBet::find($auto['id'])->status)->toBe(JetBet::STATUS_LOST);
+});
+
+it('refuses a cash-out that arrived at the crash moment, or got the fence after cash-outs closed, and logs it', function (string $arrival, string $lock) {
+    Log::spy();
+    [$round, $manual] = jetCrashedNearOneNinety($this->player);
+    $crashesAt = app(MultiplierCalculator::class)->crashesAt($round->started_at, 0.25, 1.90);
+    $closesAt = app(CashoutService::class)->closesAt($round);
+    $at = fn (string $moment) => match ($moment) {
+        'before crash' => $round->started_at->copy()->addMilliseconds(2500),
+        'crash' => $crashesAt->copy(),
+        'within grace' => $crashesAt->copy()->addMilliseconds(500),
+        'closed' => $closesAt->copy(),
+    };
+    $this->travelTo($at($lock));
+
+    expect(jetError(fn () => jetCashOut($this->player, $manual['id'], null, $at($arrival))))->toBe('ROUND_CLOSED')
+        ->and(JetBet::find($manual['id'])->status)->toBe(JetBet::STATUS_ACTIVE)
+        ->and(DB::table('wager_settlements')->count())->toBe(0)
+        ->and(DB::table('jet_operations')->count())->toBe(2);
+
+    Log::shouldHaveReceived('info')->once()->with('Jet cash-out refused', Mockery::on(fn (array $context) => $context['code'] === 'ROUND_CLOSED'
+        && $context['bet_id'] === $manual['id']
+        && $context['round_number'] === $round->round_number
+        && $context['crash_multiplier'] === '1.90'
+        && $context['arrived_at'] === $at($arrival)->format('Y-m-d\TH:i:s.uP')
+        && ! array_diff(array_keys($context), ['code', 'bet_id', 'round_number', 'round_status', 'arrived_at', 'lock_acquired_at', 'crash_at', 'crash_multiplier', 'multiplier_at_arrival'])));
+})->with([
+    'arrived at the crash moment' => ['crash', 'within grace'],
+    'arrived in time, fence taken after the grace' => ['before crash', 'closed'],
+]);
+
+it('refuses a cash-out on a settled round', function () {
+    [$round, $manual] = jetCrashedNearOneNinety($this->player);
+    $arrivedAt = $round->started_at->copy()->addMilliseconds(2500);
+    $this->travelTo(app(CashoutService::class)->closesAt($round));
+    app(SettlementService::class)->settle($round);
+
+    expect(jetError(fn () => jetCashOut($this->player, $manual['id'], null, $arrivedAt)))->toBe('ALREADY_SETTLED')
+        ->and(JetBet::find($manual['id'])->status)->toBe(JetBet::STATUS_LOST)
+        ->and(jetBalance($this->player))->toBe('800.00');
+});
+
+it('lets the loop settle a crashed round only once manual cash-outs have closed', function () {
+    $recovery = app(RoundRecoveryService::class);
+    $recovery->acquire();
+    $round = jetBettingRound('1.90');
+    $this->travelTo($round->betting_closes_at);
+    $round = $recovery->tick();
+    $closesAt = app(CashoutService::class)->closesAt($round);
+
+    $this->travelTo($round->started_at->copy()->addMilliseconds(2600));
+    expect($recovery->tick()->status)->toBe(JetRound::STATUS_CRASHED);
+
+    $this->travelTo($closesAt->copy()->subMillisecond());
+    expect($recovery->tick()->status)->toBe(JetRound::STATUS_CRASHED);
+
+    $this->travelTo($closesAt);
+    expect($recovery->tick()->status)->toBe(JetRound::STATUS_SETTLED);
+});
+
+it('lets the loop finish a round voided during the cash-out grace', function () {
+    [$round, $manual] = jetCrashedNearOneNinety($this->player);
+    $recovery = app(RoundRecoveryService::class);
+    $recovery->acquire();
+    // An admin void has taken the round out of play while the loop still holds it as crashed
+    DB::table('jet_rounds')->where('id', $round->id)->update(['status' => JetRound::STATUS_VOIDING, 'void_reason' => 'admin test', 'voided_by' => 'admin']);
+    $this->travelTo(app(CashoutService::class)->closesAt($round));
+
+    expect(app(SettlementService::class)->settle($round)->status)->toBe(JetRound::STATUS_VOIDING)
+        ->and($recovery->tick()->status)->toBe(JetRound::STATUS_VOIDED)
+        ->and(JetBet::find($manual['id'])->status)->toBe(JetBet::STATUS_VOID);
 });
 
 it('settles auto cash-outs: strictly below the crash wins at the target, exactly at the crash loses', function () {
