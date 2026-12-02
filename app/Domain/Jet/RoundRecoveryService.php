@@ -21,6 +21,7 @@ class RoundRecoveryService
         private SettlementService $settlement,
         private MultiplierCalculator $calculator,
         private JetContext $context,
+        private CashoutService $cashouts,
     ) {}
 
     public function ownsLease(): bool
@@ -102,7 +103,8 @@ class RoundRecoveryService
         });
 
         return match ($round?->status) {
-            JetRound::STATUS_CRASHED => $this->settlement->settle($round),
+            // Manual cash-outs that arrived before the crash may still be waiting on the fence until they close
+            JetRound::STATUS_CRASHED => now()->greaterThanOrEqualTo($this->cashouts->closesAt($round)) ? $this->settlement->settle($round) : $round,
             JetRound::STATUS_VOIDING => $this->settlement->completeVoid($round),
             default => $round,
         };

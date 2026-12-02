@@ -24,6 +24,10 @@ return [
     // M(t) = e^(k·t)
     'acceleration_k' => (float) env('JET_ACCELERATION_K', 0.25),
 
+    // A manual cash-out that reached the server before the crash moment is still honoured if it gets the Jet fence
+    // within this long after that moment (it waited behind other work); the loop settles the round only after it.
+    'cashout_grace_ms' => max(0, min(1000, (int) env('JET_CASHOUT_GRACE_MS', 1000))),
+
     // How long the game loop's database lease lasts without a renewal.
     'lease_seconds' => 15,
 

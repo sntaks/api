@@ -1,8 +1,10 @@
 <?php
 
 use App\Domain\Jet\JetException;
+use App\Domain\Jet\RoundService;
 use App\Models\Customer;
 use App\Models\Game;
+use App\Models\JetBet;
 use App\Models\Wallet;
 use App\Services\LaunchTokenService;
 use App\Services\PlayerTokenService;
@@ -123,3 +125,29 @@ it('does not let a player cash out another player\'s bet', function () {
     $this->postJson("/api/v1/jet/bets/{$bet['id']}/cashout", [], jetBearer($other) + ['Idempotency-Key' => 'steal'])
         ->assertNotFound()->assertJsonPath('error.code', 'NOT_FOUND');
 });
+
+it('prices a cash-out at the moment PHP received the request, not when it got the fence', function () {
+    $round = jetBettingRound('1.90');
+    $bet = jetPlace($this->player, $round, '100.00')['bet'];
+    $this->travelTo($round->betting_closes_at);
+    $round = app(RoundService::class)->startRound($round);
+    $this->travelTo($round->started_at->copy()->addMilliseconds(2600));
+    app(RoundService::class)->crashRound($round);
+    $this->travelTo($round->started_at->copy()->addMilliseconds(2900));
+
+    $this->withServerVariables(['REQUEST_TIME_FLOAT' => $round->started_at->getTimestamp() + 2.5])
+        ->postJson("/api/v1/jet/bets/{$bet['id']}/cashout", [], jetBearer($this->player) + ['Idempotency-Key' => 'early'])
+        ->assertOk()
+        ->assertJsonPath('bet.status', 'won')
+        ->assertJsonPath('bet.cashout_multiplier', '1.86');
+});
+
+it('refuses a client-supplied cash-out multiplier or time', function (string $field) {
+    $round = jetBettingRound();
+    $bet = jetPlace($this->player, $round, '100.00')['bet'];
+
+    $this->postJson("/api/v1/jet/bets/{$bet['id']}/cashout", [$field => '1.50'], jetBearer($this->player) + ['Idempotency-Key' => 'forged'])
+        ->assertUnprocessable();
+
+    expect(JetBet::find($bet['id'])->status)->toBe(JetBet::STATUS_ACTIVE);
+})->with(['multiplier', 'at_multiplier']);

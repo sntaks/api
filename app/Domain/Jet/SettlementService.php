@@ -11,8 +11,9 @@ use RuntimeException;
 
 /**
  * Pays a crashed round and voids a broken one through WagerRoundService. The money calls run OUTSIDE the Jet
- * fence: nothing can change a crashed or voiding round's bets any more (cash-outs need a running round), so a
- * large round does not hold up the next one's bets. WagerRoundService is idempotent, so a retry after a crash
+ * fence: nothing can change a crashed or voiding round's bets any more, so a large round does not hold up the
+ * next one's bets. (A crashed round accepts late-locked manual cash-outs until CashoutService::closesAt; the loop
+ * settles only after that, and settle() first passes the fence once, so every such cash-out has committed.) WagerRoundService is idempotent, so a retry after a crash
  * re-runs it safely; the jet rows are then copied from the wagers under the fence.
  */
 class SettlementService
@@ -25,6 +26,13 @@ class SettlementService
      */
     public function settle(JetRound $round): JetRound
     {
+        $round = JetLock::run(fn () => JetRound::whereKey($round->id)->lockForUpdate()->firstOrFail());
+
+        // An admin void during the cash-out grace, or a settle that already finished: the loop goes on from there
+        if (in_array($round->status, [JetRound::STATUS_VOIDING, ...JetRound::FINISHED], true)) {
+            return $round;
+        }
+
         if ($round->status !== JetRound::STATUS_CRASHED) {
             throw new RuntimeException("Jet round {$round->round_number} is {$round->status}, not crashed");
         }

@@ -14,8 +14,10 @@ use App\Http\Requests\Jet\PlaceJetBetRequest;
 use App\Models\Customer;
 use App\Models\JetBet;
 use App\Models\Wallet;
+use Carbon\CarbonInterface;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -74,8 +76,12 @@ class JetPlayerController extends Controller
         return response()->json($result, 201);
     }
 
+    /**
+     * Priced at the moment the request reached PHP, before middleware, validation and the Jet fence.
+     */
     public function cashout(Request $request, string $bet, OperationService $operations, CashoutService $cashouts): JsonResponse
     {
+        $arrivedAt = $this->arrivedAt($request);
         $request->validate(['multiplier' => ['prohibited'], 'at_multiplier' => ['prohibited']]);
         $customer = $this->player($request);
 
@@ -84,7 +90,7 @@ class JetPlayerController extends Controller
         }
 
         return response()->json($operations->execute($customer, $this->operationKey($request), ['type' => 'cashout', 'bet_id' => (int) $bet],
-            fn () => $cashouts->cashOut($customer, (int) $bet)));
+            fn () => $cashouts->cashOut($customer, (int) $bet, $arrivedAt)));
     }
 
     /**
@@ -125,6 +131,21 @@ class JetPlayerController extends Controller
     private function player(Request $request): Customer
     {
         return $request->attributes->get('jet_player') ?? throw new JetException('UNAUTHENTICATED', 401);
+    }
+
+    /**
+     * PHP's own request start time (set by the SAPI, never from a header), never later than now.
+     */
+    private function arrivedAt(Request $request): CarbonInterface
+    {
+        $now = Date::now();
+        $started = (float) $request->server('REQUEST_TIME_FLOAT', 0);
+
+        if ($started <= 0 || $started >= $now->getPreciseTimestamp(6) / 1_000_000) {
+            return $now;
+        }
+
+        return Date::createFromFormat('U.u', sprintf('%.6F', $started))->setTimezone($now->getTimezone());
     }
 
     private function operationKey(Request $request): string
